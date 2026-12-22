@@ -1,0 +1,19 @@
+# Secrets — never commit API keys or private keys
+.env
+*.env
+!/.env.example
+*secret*
+*private*key*
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Bot runtime state / logs
+*.log
+state/

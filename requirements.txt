@@ -1,0 +1,3 @@
+# Official Polyester Python SDK. 0.35.0 is the current testnet
+# minimum/latest (checked via GET /v1/system/version, 2026-12-22).
+polyester-sdk==0.35.0
