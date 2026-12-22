@@ -1,0 +1,51 @@
+name: Polyester Testnet Bot
+
+on:
+  schedule:
+    # 07:35 WIB (Asia/Jakarta, UTC+7) = 00:35 UTC, every day.
+    # Daily claim resets 00:00 UTC, so this runs 35 minutes after reset.
+    - cron: "35 0 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "run = claim + trade, check = read-only, claim = claim only"
+        type: choice
+        options: [check, run, claim]
+        default: check
+      dry_run:
+        description: "Dry run (no claim, no orders)"
+        type: boolean
+        default: false
+
+# Never let two bot runs trade at the same time.
+concurrency:
+  group: polyester-bot
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    # Worst case: pairs run one-by-one (small balance): 5 pairs x 9 waits x 5m
+    # = ~3h45m plus orders. 300m stays under the 6h GitHub Actions limit.
+    timeout-minutes: 300
+    env:
+      POLYESTER_API_KEY_ID: ${{ secrets.POLYESTER_API_KEY_ID }}
+      POLYESTER_API_PRIVATE_KEY: ${{ secrets.POLYESTER_API_PRIVATE_KEY }}
+      POLYESTER_ACCOUNT_ID: ${{ secrets.POLYESTER_ACCOUNT_ID }}
+      BOT_PAIRS: "BTC-USDT,ETH-USDT,SOL-USDT,BNB-USDT,XRP-USDT"
+      BOT_BUY_USD: "50"
+      BOT_TARGET_USD: "500"
+      BOT_INTERVAL_SEC: "300"
+      BOT_DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install official Polyester Python SDK (pinned)
+        run: pip install -r requirements.txt
+      - name: Run bot
+        run: python bot.py --mode "${{ inputs.mode || 'run' }}"
