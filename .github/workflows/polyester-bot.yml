@@ -32,8 +32,8 @@ jobs:
     # = ~3h45m plus orders. 300m stays under the 6h GitHub Actions limit.
     timeout-minutes: 300
     env:
-      POLYESTER_API_KEY_ID: ${{ secrets.POLYESTER_API_KEY_ID }}
-      POLYESTER_API_PRIVATE_KEY: ${{ secrets.POLYESTER_API_PRIVATE_KEY }}
+      POLYESTER_API_KEY_ID: ${{ secrets.POLYESTER_API_KEY_ID || secrets.POLYSTER_API_KEY_ID }}
+      POLYESTER_API_PRIVATE_KEY: ${{ secrets.POLYESTER_API_PRIVATE_KEY || secrets.POLYSTER_API_PRIVATE_KEY }}
       POLYESTER_ACCOUNT_ID: ${{ secrets.POLYESTER_ACCOUNT_ID }}
       BOT_PAIRS: "BTC-USDT,ETH-USDT,SOL-USDT,BNB-USDT,XRP-USDT"
       BOT_BUY_USD: "50"
