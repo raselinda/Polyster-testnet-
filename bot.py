@@ -139,13 +139,19 @@ class Bot:
             if pair.get("symbol"):
                 self.pairs_info[str(pair["symbol"])] = pair
         for asset in spot.raw.get("assets") or []:
-            if asset.get("asset") and asset.get("ledgerId") is not None:
-                self.asset_ids[str(asset["asset"])] = int(asset["ledgerId"])
+            ledger_id = asset.get("ledgerId", asset.get("ledger_id"))
+            if asset.get("asset") and ledger_id is not None:
+                self.asset_ids[str(asset["asset"])] = int(ledger_id)
         missing = [s for s in self.cfg.pairs if s not in self.pairs_info]
         if missing:
             raise SystemExit(f"Pairs not listed on Polyester testnet: {missing}")
+        # REST spells it "ENABLED"; the SDK's ConnectRPC raw dict carries the
+        # proto enum ("PAIR_STATUS_ENABLED" or 1).
+        enabled_values = {"ENABLED", "PAIR_STATUS_ENABLED", "1"}
         disabled = [
-            s for s in self.cfg.pairs if str(self.pairs_info[s].get("status", "")).upper() != "ENABLED"
+            s
+            for s in self.cfg.pairs
+            if str(self.pairs_info[s].get("status", "")).upper() not in enabled_values
         ]
         if disabled:
             raise SystemExit(f"Pairs not ENABLED right now: {disabled}")
@@ -289,7 +295,7 @@ class Bot:
             return
         cid = client_order_id(self.tag, state.symbol, "sell", 1)
         pair = self.pairs_info[state.symbol]
-        step = Decimal(str(pair.get("stepSize") or "0.00000001"))
+        step = Decimal(str(pair.get("stepSize") or pair.get("step_size") or "0.00000001"))
         base_asset = state.symbol.split("-", 1)[0]
         available_base = await self.available(base_asset)
         qty = align_down(min(state.net_base, available_base), step)
