@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "run = claim + trade, check = read-only, claim = claim only"
+        description: "run = claim + convert + trade, check = read-only, claim = claim only, convert = sell all to USDT"
         type: choice
-        options: [check, run, claim]
+        options: [check, run, claim, convert]
         default: check
       dry_run:
         description: "Dry run (no claim, no orders)"
