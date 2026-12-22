@@ -71,3 +71,5 @@ history, jadi tidak ada buy/sell dobel.
   bukan diulang dari nol.
 - Paper asset testnet tidak punya nilai uang dan tidak menjamin reward/airdrop
   apa pun.
+
+Mode `convert` menjual semua saldo non-USDT ke USDT; mode `run` menjalankannya otomatis setelah claim, sebelum trading.

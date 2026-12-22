@@ -341,6 +341,53 @@ class Bot:
             f"(buys filled ${fmt(state.filled_quote)}/${fmt(self.cfg.target_usd)})"
         )
 
+    async def convert_all_to_usdt(self) -> None:
+        """Market-sell every non-USDT balance into USDT (swap all rewards)."""
+        enabled_values = {"ENABLED", "PAIR_STATUS_ENABLED", "1"}
+        balances = await self.client.balances.list()
+        by_id = {int(row.asset_id): row for row in balances.balances}
+        for asset, asset_id in sorted(self.asset_ids.items()):
+            if asset == "USDT":
+                continue
+            row = by_id.get(asset_id)
+            if row is None:
+                continue
+            qty_available = Decimal(format_ledger_u128(row.available))
+            if qty_available <= 0:
+                continue
+            symbol = f"{asset}-USDT"
+            pair = self.pairs_info.get(symbol)
+            if pair is None or str(pair.get("status", "")).upper() not in enabled_values:
+                log(f"Convert: skip {asset} (no enabled {symbol} pair), balance {fmt(qty_available)}")
+                continue
+            step = Decimal(str(pair.get("stepSize") or pair.get("step_size") or "0.00000001"))
+            qty = align_down(qty_available, step)
+            if qty <= 0:
+                log(f"Convert: skip {asset} dust {fmt(qty_available)}")
+                continue
+            if self.cfg.dry_run:
+                log(f"DRY RUN: would market-sell {fmt(qty)} {asset} -> USDT via {symbol}")
+                continue
+            cid = f"p{self.tag}-{asset.lower()}-x{datetime.now(UTC).strftime('%H%M%S')}"
+            try:
+                await self.client.orders.create(
+                    symbol=symbol,
+                    side="sell",
+                    order_type="market",
+                    tif="ioc",
+                    qty=fmt(qty),
+                    client_order_id=cid,
+                )
+                order = await self.wait_terminal(cid)
+                if order is not None and order.status == "filled":
+                    log(f"Convert: SOLD {fmt(qty)} {asset} for ~${fmt(order.cum_quote())} USDT")
+                else:
+                    status = order.status if order else "unknown"
+                    log(f"Convert: {asset} sell did not fill (status={status}); continuing")
+            except Exception as exc:  # keep converting the rest
+                log(f"Convert: {asset} sell failed ({exc}); continuing")
+        log(f"Convert done. USDT available=${fmt(await self.available('USDT'))}")
+
     async def trade_batch(self, states: list[PairState]) -> None:
         pending = [s for s in states if not s.sold]
         for round_no in range(1, self.cfg.max_rounds + 1):
@@ -399,9 +446,14 @@ class Bot:
             await self.rebuild_state()
             log("Check OK: API key, pairs and balances are readable. No orders placed.")
             return
+        if mode == "convert":
+            await self.convert_all_to_usdt()
+            return
         await self.claim_daily()
         if mode == "claim":
             return
+        # Swap every reward/other asset into USDT so trading capital is max.
+        await self.convert_all_to_usdt()
         states = await self.rebuild_state()
         remaining = [states[s] for s in self.cfg.pairs if not states[s].sold]
         if not remaining:
@@ -448,9 +500,9 @@ async def amain() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--mode",
-        choices=["run", "check", "claim"],
+        choices=["run", "check", "claim", "convert"],
         default="run",
-        help="run=claim+trade (default), check=read-only, claim=claim only",
+        help="run=claim+convert+trade (default), check=read-only, claim=claim only, convert=sell all to USDT",
     )
     args = parser.parse_args()
     cfg = Config.from_env()
