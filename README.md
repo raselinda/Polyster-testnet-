@@ -21,7 +21,9 @@ $2.500 buy + $2.500 sell.
 Pair dijalankan paralel sejauh saldo USDT memungkinkan (satu pair butuh ±$500
 tertahan sampai sell). Kalau saldo kecil, pair diselesaikan satu-satu dan
 hasil sell dipakai lagi untuk pair berikutnya — semua 5 pair tetap selesai,
-hanya lebih lama (maksimal ±3 jam 45 menit).
+hanya lebih lama (maksimal ±3 jam 45 menit). Kalau saldo bahkan di bawah
+$500, bot menjual dulu akumulasi sementara untuk memutar modal, lalu lanjut
+buy pair yang sama sampai total buy terisi $500.
 
 Bot aman di-run ulang di hari yang sama: setiap order punya
 `client_order_id` tetap per hari, dan progres dibaca ulang dari order

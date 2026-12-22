@@ -115,6 +115,7 @@ class PairState:
     filled_quote: Decimal = Decimal("0")
     net_base: Decimal = Decimal("0")
     buys_done: int = 0
+    sells_done: int = 0
     sold: bool = False
     seen_ids: set[str] = field(default_factory=set)
 
@@ -205,7 +206,8 @@ class Bot:
             limit=100,
             start_ts_ns=int(day_start.timestamp() * 1_000_000_000),
         )
-        for order in history.orders:
+        # Buys first: a sell's final/recycle meaning depends on filled buys.
+        for order in sorted(history.orders, key=lambda o: 0 if o.side == "buy" else 1):
             cid = order.client_order_id or ""
             if not cid.startswith(prefix):
                 continue
@@ -227,7 +229,13 @@ class Bot:
                     fee = order.fee_total.amount
                     state.net_base += fee if order.fee_total.is_rebate else -fee
             elif order.side == "sell" and order.status == "filled":
-                state.sold = True
+                state.sells_done += 1
+                if order.cum_qty is not None:
+                    state.net_base -= order.cum_qty.as_decimal()
+                # An intermediate capital-recycling sell does not finish the
+                # pair; only a sell after the buy target is reached does.
+                if state.filled_quote >= self.cfg.target_usd:
+                    state.sold = True
         for state in states.values():
             if state.seen_ids:
                 log(
@@ -289,11 +297,11 @@ class Bot:
         if filled <= 0:
             raise RuntimeError(f"{state.symbol} buy #{seq} filled $0 (status={order.status})")
 
-    async def market_sell_all(self, state: PairState) -> None:
-        if state.sold:
+    async def market_sell_all(self, state: PairState, *, final: bool = True) -> None:
+        if final and state.sold:
             log(f"{state.symbol}: already sold today, skipping")
             return
-        cid = client_order_id(self.tag, state.symbol, "sell", 1)
+        cid = client_order_id(self.tag, state.symbol, "sell", state.sells_done + 1)
         pair = self.pairs_info[state.symbol]
         step = Decimal(str(pair.get("stepSize") or pair.get("step_size") or "0.00000001"))
         base_asset = state.symbol.split("-", 1)[0]
@@ -301,7 +309,10 @@ class Bot:
         qty = align_down(min(state.net_base, available_base), step)
         if self.cfg.dry_run:
             log(f"DRY RUN: would market-sell all accumulated {base_asset} ({cid})")
-            state.sold = True
+            state.sells_done += 1
+            state.net_base = Decimal("0")
+            if final:
+                state.sold = True
             return
         if qty <= 0:
             raise RuntimeError(
@@ -320,10 +331,14 @@ class Bot:
         if order is None or order.status != "filled":
             status = order.status if order else "unknown"
             raise RuntimeError(f"{state.symbol} sell did not fill (status={status})")
-        state.sold = True
+        state.sells_done += 1
+        state.net_base = max(Decimal("0"), state.net_base - qty)
+        if final:
+            state.sold = True
+        kind = "SOLD" if final else "RECYCLE-SELL (capital too small to hold to target)"
         log(
-            f"{state.symbol}: SOLD {fmt(qty)} {base_asset} for ~${fmt(order.cum_quote())} "
-            f"(buys filled ${fmt(state.filled_quote)})"
+            f"{state.symbol}: {kind} {fmt(qty)} {base_asset} for ~${fmt(order.cum_quote())} "
+            f"(buys filled ${fmt(state.filled_quote)}/${fmt(self.cfg.target_usd)})"
         )
 
     async def trade_batch(self, states: list[PairState]) -> None:
@@ -339,11 +354,25 @@ class Bot:
                 f"(USDT available ${fmt(usdt)}, needed this round ${fmt(needed)})"
             )
             if not self.cfg.dry_run and usdt < needed:
-                raise RuntimeError(
-                    f"Insufficient USDT: available ${fmt(usdt)}, need ${fmt(needed)} this round. "
-                    "Claim more daily rewards or top up testnet USDT, then re-run "
-                    "(today's progress is recovered from order history)."
-                )
+                held = [s for s in active if s.net_base > 0]
+                if held:
+                    # Capital cannot hold every pair to target: sell what is
+                    # held, recycle the USDT, and keep buying the same pairs
+                    # until cumulative fills reach the target.
+                    log(
+                        f"USDT ${fmt(usdt)} < ${fmt(needed)} needed; recycling capital "
+                        f"by selling held {[s.symbol for s in held]} first"
+                    )
+                    for state in held:
+                        await self.market_sell_all(state, final=False)
+                    usdt = await self.available("USDT")
+                    log(f"After recycle-sell: USDT available ${fmt(usdt)}")
+                if usdt < needed:
+                    raise RuntimeError(
+                        f"Insufficient USDT: available ${fmt(usdt)}, need ${fmt(needed)} this round. "
+                        "Claim more daily rewards or top up testnet USDT, then re-run "
+                        "(today's progress is recovered from order history)."
+                    )
             for state in active:
                 await self.market_buy(state)
             still = [s for s in pending if s.filled_quote < self.cfg.target_usd]
