@@ -9,6 +9,12 @@ Strategy (defaults, all overridable by env):
   * Pairs run in parallel only as far as the USDT balance allows
     (one pair needs ~$500 held until its sell), so a small balance still
     finishes all 5 pairs by recycling the sell proceeds.
+  * Mode `volume`: claim + convert, then repeat full-balance round trips
+    (split ~99% of USDT across the pairs, market-buy all in parallel, then
+    market-sell everything received) until cumulative filled buy+sell quote
+    volume reaches BOT_VOLUME_TARGET_USD (default $500k), the time budget
+    (BOT_VOLUME_MAX_MINUTES, default 240) runs out, or USDT falls below
+    BOT_VOLUME_MIN_BALANCE_PCT (default 50%) of the starting balance.
 
 Safety:
   * Testnet environment is hard-coded; there is no mainnet switch.
@@ -23,8 +29,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import os
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import ROUND_DOWN, Decimal
@@ -54,6 +62,10 @@ class Config:
     interval_sec: int
     max_rounds: int
     dry_run: bool
+    volume_target_usd: Decimal = Decimal("500000")
+    volume_max_minutes: int = 240
+    volume_min_balance_pct: Decimal = Decimal("50")
+    volume_pairs: tuple[str, ...] = DEFAULT_PAIRS
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -63,6 +75,12 @@ class Config:
             if pairs_raw
             else DEFAULT_PAIRS
         )
+        volume_pairs_raw = os.getenv("BOT_VOLUME_PAIRS", "").strip()
+        volume_pairs = (
+            tuple(p.strip().upper() for p in volume_pairs_raw.split(",") if p.strip())
+            if volume_pairs_raw
+            else pairs
+        )
         cfg = cls(
             pairs=pairs,
             buy_usd=env_decimal("BOT_BUY_USD", "50"),
@@ -70,6 +88,10 @@ class Config:
             interval_sec=env_int("BOT_INTERVAL_SEC", 300),
             max_rounds=env_int("BOT_MAX_ROUNDS", 20),
             dry_run=os.getenv("BOT_DRY_RUN", "").strip().lower() in {"1", "true", "yes"},
+            volume_target_usd=env_decimal("BOT_VOLUME_TARGET_USD", "500000"),
+            volume_max_minutes=env_int("BOT_VOLUME_MAX_MINUTES", 240),
+            volume_min_balance_pct=env_decimal("BOT_VOLUME_MIN_BALANCE_PCT", "50"),
+            volume_pairs=volume_pairs,
         )
         if len(cfg.pairs) != 5:
             raise SystemExit(f"BOT_PAIRS must list exactly 5 pairs, got {cfg.pairs}")
@@ -77,6 +99,14 @@ class Config:
             raise SystemExit("BOT_BUY_USD must be at least 50 (minimum buy per instruction)")
         if cfg.target_usd < cfg.buy_usd:
             raise SystemExit("BOT_TARGET_USD must be >= BOT_BUY_USD")
+        if cfg.volume_target_usd <= 0:
+            raise SystemExit("BOT_VOLUME_TARGET_USD must be > 0")
+        if not 1 <= cfg.volume_max_minutes <= 330:
+            raise SystemExit("BOT_VOLUME_MAX_MINUTES must be 1..330 (under the 6h Actions limit)")
+        if not Decimal("0") <= cfg.volume_min_balance_pct <= Decimal("100"):
+            raise SystemExit("BOT_VOLUME_MIN_BALANCE_PCT must be 0..100")
+        if not cfg.volume_pairs or len(set(cfg.volume_pairs)) != len(cfg.volume_pairs):
+            raise SystemExit(f"BOT_VOLUME_PAIRS must list unique pairs, got {cfg.volume_pairs}")
         return cfg
 
 
@@ -96,6 +126,37 @@ def parallel_width(usdt_available: Decimal, target_usd: Decimal, pair_count: int
         return pair_count
     width = int(usdt_available // target_usd)
     return max(1, min(pair_count, width))
+
+
+def volume_client_order_id(run_tag: str, cycle: int, symbol: str, side: str) -> str:
+    """Unique per volume run/cycle/side/pair; `v` prefix cannot collide with
+    the daily mode's `p<tag>-...` ids or convert's `p<tag>-<asset>-x...`."""
+    base = symbol.split("-", 1)[0].lower()
+    return f"v{run_tag}-{cycle:04d}-{base}-{side[0]}"
+
+
+def volume_cycle_plan(
+    usdt_available: Decimal, pair_count: int, buffer_pct: Decimal = Decimal("1")
+) -> tuple[Decimal, Decimal]:
+    """Per-pair buy size and total deployed for one volume cycle.
+
+    Deploys (100 - buffer_pct)% of USDT split evenly, per-pair size floored
+    to whole cents so the parallel buys cannot overdraw the balance.
+    """
+    if pair_count <= 0 or usdt_available <= 0:
+        return Decimal("0"), Decimal("0")
+    deployable = usdt_available * (Decimal("100") - buffer_pct) / Decimal("100")
+    per_pair = align_down(deployable / pair_count, Decimal("0.01"))
+    return per_pair, per_pair * pair_count
+
+
+def estimate_cycles_remaining(remaining_usd: Decimal, cycle_volume_usd: Decimal) -> int | None:
+    """Cycles still needed at the given per-cycle volume (None if unknown)."""
+    if remaining_usd <= 0:
+        return 0
+    if cycle_volume_usd <= 0:
+        return None
+    return math.ceil(remaining_usd / cycle_volume_usd)
 
 
 def align_down(value: Decimal, step: Decimal) -> Decimal:
@@ -388,6 +449,198 @@ class Bot:
                 log(f"Convert: {asset} sell failed ({exc}); continuing")
         log(f"Convert done. USDT available=${fmt(await self.available('USDT'))}")
 
+    @staticmethod
+    def _net_base_received(order) -> Decimal:
+        net = order.cum_qty.as_decimal() if order.cum_qty is not None else Decimal("0")
+        if order.fee_asset == "base" and order.fee_total is not None:
+            fee = order.fee_total.amount
+            net += fee if order.fee_total.is_rebate else -fee
+        return net
+
+    async def _volume_buy(self, symbol: str, amount: Decimal, cid: str) -> tuple[Decimal, Decimal]:
+        """Market-buy; returns (filled_quote, net_base_received)."""
+        await self.client.orders.create(
+            symbol=symbol,
+            side="buy",
+            order_type="market",
+            tif="ioc",
+            max_quote_debit=fmt(amount),
+            client_order_id=cid,
+        )
+        order = await self.wait_terminal(cid)
+        if order is None:
+            raise RuntimeError(f"{symbol} buy {cid} accepted but not readable yet")
+        filled = order.cum_quote()
+        if filled <= 0:
+            raise RuntimeError(f"{symbol} buy {cid} filled $0 (status={order.status})")
+        return filled, self._net_base_received(order)
+
+    async def _volume_sell(self, symbol: str, net_base: Decimal, cid: str) -> Decimal:
+        """Market-sell the base received this cycle; returns filled_quote."""
+        pair = self.pairs_info[symbol]
+        step = Decimal(str(pair.get("stepSize") or pair.get("step_size") or "0.00000001"))
+        base_asset = symbol.split("-", 1)[0]
+        available_base = await self.available(base_asset)
+        qty = align_down(min(net_base, available_base), step)
+        if qty <= 0:
+            raise RuntimeError(
+                f"{symbol} sell {cid}: nothing to sell "
+                f"(net_base={fmt(net_base)}, available={fmt(available_base)})"
+            )
+        await self.client.orders.create(
+            symbol=symbol,
+            side="sell",
+            order_type="market",
+            tif="ioc",
+            qty=fmt(qty),
+            client_order_id=cid,
+        )
+        order = await self.wait_terminal(cid)
+        if order is None or order.cum_quote() <= 0:
+            status = order.status if order else "unknown"
+            raise RuntimeError(f"{symbol} sell {cid} did not fill (status={status})")
+        return order.cum_quote()
+
+    def volume_dry_run_plan(self) -> None:
+        """Print the volume plan with an assumed balance; places no orders."""
+        usdt = env_decimal("BOT_DRY_RUN_USDT", "1000")
+        pairs = self.cfg.volume_pairs
+        per_pair, deployed = volume_cycle_plan(usdt, len(pairs))
+        # Idealised cycle volume: buy fills ~deployed, sell fills ~deployed
+        # again (fees/slippage ignored, so this is an upper bound).
+        cycle_volume = deployed * 2
+        cycles = estimate_cycles_remaining(self.cfg.volume_target_usd, cycle_volume)
+        log(
+            f"DRY RUN volume plan: USDT assumed=${fmt(usdt)} pairs={list(pairs)} "
+            f"per-pair buy=${fmt(per_pair)} deployed/cycle=${fmt(deployed)} "
+            f"ideal volume/cycle=${fmt(cycle_volume)} target=${fmt(self.cfg.volume_target_usd)}"
+        )
+        if cycles is None:
+            log("DRY RUN: balance too small to deploy anything; no cycles possible.")
+            return
+        log(
+            f"DRY RUN: ~{cycles} cycle(s) needed; at 20-40s/cycle that is "
+            f"~{cycles * 20 // 60}-{cycles * 40 // 60} min "
+            f"(budget {self.cfg.volume_max_minutes} min). "
+            f"Stop floor: USDT < {fmt(self.cfg.volume_min_balance_pct)}% of "
+            f"${fmt(usdt)} = ${fmt(usdt * self.cfg.volume_min_balance_pct / 100)}."
+        )
+        cumulative = Decimal("0")
+        for cycle in range(1, min(cycles, 3) + 1):
+            cumulative += cycle_volume
+            log(
+                f"DRY RUN cycle {cycle}: buy {len(pairs)}x${fmt(per_pair)} parallel, "
+                f"sell all received, volume=${fmt(cycle_volume)} "
+                f"cumulative=${fmt(cumulative)}/${fmt(self.cfg.volume_target_usd)}"
+            )
+        if cycles > 3:
+            log(f"DRY RUN: ... cycles 4-{cycles} identical until target/time/floor stop.")
+
+    async def volume_loop(self) -> None:
+        pairs = list(self.cfg.volume_pairs)
+        enabled_values = {"ENABLED", "PAIR_STATUS_ENABLED", "1"}
+        bad = [
+            s
+            for s in pairs
+            if s not in self.pairs_info
+            or str(self.pairs_info[s].get("status", "")).upper() not in enabled_values
+        ]
+        if bad:
+            raise SystemExit(f"Volume pairs not listed/ENABLED on Polyester testnet: {bad}")
+        start_usdt = await self.available("USDT")
+        floor = start_usdt * self.cfg.volume_min_balance_pct / Decimal("100")
+        run_tag = datetime.now(UTC).strftime("%y%m%d%H%M%S")
+        deadline = time.monotonic() + self.cfg.volume_max_minutes * 60
+        log(
+            f"Volume mode: target=${fmt(self.cfg.volume_target_usd)} pairs={pairs} "
+            f"start USDT=${fmt(start_usdt)} floor=${fmt(floor)} "
+            f"({fmt(self.cfg.volume_min_balance_pct)}%) max={self.cfg.volume_max_minutes}min "
+            f"run_tag=v{run_tag}"
+        )
+        if start_usdt <= 0:
+            raise RuntimeError("Volume mode: USDT balance is $0 after claim+convert; nothing to cycle.")
+        cumulative = Decimal("0")
+        zero_streak = 0
+        cycle = 0
+        stop_reason = "target reached"
+        while cumulative < self.cfg.volume_target_usd:
+            if time.monotonic() >= deadline:
+                stop_reason = f"time budget {self.cfg.volume_max_minutes}min exhausted"
+                break
+            usdt = await self.available("USDT")
+            if usdt < floor:
+                stop_reason = f"USDT ${fmt(usdt)} below floor ${fmt(floor)}"
+                break
+            per_pair, deployed = volume_cycle_plan(usdt, len(pairs))
+            if per_pair < Decimal("1"):
+                stop_reason = f"USDT ${fmt(usdt)} too small to split across {len(pairs)} pairs"
+                break
+            cycle += 1
+            started = time.monotonic()
+            buys = await asyncio.gather(
+                *(
+                    self._volume_buy(
+                        symbol,
+                        per_pair,
+                        volume_client_order_id(run_tag, cycle, symbol, "buy"),
+                    )
+                    for symbol in pairs
+                ),
+                return_exceptions=True,
+            )
+            cycle_volume = Decimal("0")
+            held: list[tuple[str, Decimal]] = []
+            for symbol, result in zip(pairs, buys):
+                if isinstance(result, BaseException):
+                    log(f"Cycle {cycle} {symbol} buy failed: {result}")
+                else:
+                    filled, net_base = result
+                    cycle_volume += filled
+                    if net_base > 0:
+                        held.append((symbol, net_base))
+            if held:
+                sells = await asyncio.gather(
+                    *(
+                        self._volume_sell(
+                            symbol,
+                            net_base,
+                            volume_client_order_id(run_tag, cycle, symbol, "sell"),
+                        )
+                        for symbol, net_base in held
+                    ),
+                    return_exceptions=True,
+                )
+                for (symbol, _), result in zip(held, sells):
+                    if isinstance(result, BaseException):
+                        log(f"Cycle {cycle} {symbol} sell failed: {result} (base stays held; convert next run)")
+                    else:
+                        cycle_volume += result
+            cumulative += cycle_volume
+            duration = time.monotonic() - started
+            usdt_after = await self.available("USDT")
+            remaining = self.cfg.volume_target_usd - cumulative
+            est = estimate_cycles_remaining(remaining, cycle_volume)
+            log(
+                f"Cycle {cycle}: volume=${fmt(cycle_volume)} "
+                f"cumulative=${fmt(cumulative)}/${fmt(self.cfg.volume_target_usd)} "
+                f"USDT=${fmt(usdt_after)} duration={duration:.1f}s "
+                f"est. cycles left={est if est is not None else '?'}"
+            )
+            if cycle_volume <= 0:
+                zero_streak += 1
+                if zero_streak >= 3:
+                    stop_reason = "3 consecutive cycles with zero volume"
+                    break
+            else:
+                zero_streak = 0
+            if cumulative < self.cfg.volume_target_usd:
+                await asyncio.sleep(2)  # gentle pacing against rate limits
+        log(
+            f"Volume done: {stop_reason}. cycles={cycle} "
+            f"cumulative=${fmt(cumulative)}/${fmt(self.cfg.volume_target_usd)} "
+            f"USDT start=${fmt(start_usdt)} end=${fmt(await self.available('USDT'))}"
+        )
+
     async def trade_batch(self, states: list[PairState]) -> None:
         pending = [s for s in states if not s.sold]
         for round_no in range(1, self.cfg.max_rounds + 1):
@@ -433,6 +686,10 @@ class Bot:
             await self.market_sell_all(state)
 
     async def run(self, mode: str) -> None:
+        if mode == "volume" and self.cfg.dry_run:
+            # No API access needed: plan from BOT_DRY_RUN_USDT assumption.
+            self.volume_dry_run_plan()
+            return
         await self.load_catalog()
         log(
             f"Pairs={list(self.cfg.pairs)} buy=${fmt(self.cfg.buy_usd)} "
@@ -454,6 +711,9 @@ class Bot:
             return
         # Swap every reward/other asset into USDT so trading capital is max.
         await self.convert_all_to_usdt()
+        if mode == "volume":
+            await self.volume_loop()
+            return
         states = await self.rebuild_state()
         remaining = [states[s] for s in self.cfg.pairs if not states[s].sold]
         if not remaining:
@@ -500,12 +760,18 @@ async def amain() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--mode",
-        choices=["run", "check", "claim", "convert"],
+        choices=["run", "check", "claim", "convert", "volume"],
         default="run",
-        help="run=claim+convert+trade (default), check=read-only, claim=claim only, convert=sell all to USDT",
+        help="run=claim+convert+trade (default), check=read-only, claim=claim only, "
+        "convert=sell all to USDT, volume=claim+convert+round-trip cycles to volume target",
     )
     args = parser.parse_args()
     cfg = Config.from_env()
+    if args.mode == "volume" and cfg.dry_run:
+        # Plan only; no credentials or API access required.
+        bot = Bot(None, cfg, day_tag())  # type: ignore[arg-type]
+        await bot.run(args.mode)
+        return 0
     async with make_client() as client:
         bot = Bot(client, cfg, day_tag())
         await bot.run(args.mode)
