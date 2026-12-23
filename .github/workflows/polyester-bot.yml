@@ -55,4 +55,4 @@ jobs:
       - name: Install official Polyester Python SDK (pinned)
         run: pip install -r requirements.txt
       - name: Run bot
-        run: python bot.py --mode "${{ inputs.mode || 'run' }}"
+        run: python bot.py --mode "${{ inputs.mode || 'volume' }}"
