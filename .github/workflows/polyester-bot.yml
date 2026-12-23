@@ -8,14 +8,18 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "run = claim + convert + trade, check = read-only, claim = claim only, convert = sell all to USDT"
+        description: "run = claim + convert + trade, check = read-only, claim = claim only, convert = sell all to USDT, volume = claim + convert + round-trip cycles to volume target"
         type: choice
-        options: [check, run, claim, convert]
+        options: [check, run, claim, convert, volume]
         default: check
       dry_run:
         description: "Dry run (no claim, no orders)"
         type: boolean
         default: false
+      volume_target:
+        description: "Volume mode only: cumulative filled buy+sell volume target in USD"
+        type: string
+        default: "500000"
 
 # Never let two bot runs trade at the same time.
 concurrency:
@@ -40,6 +44,9 @@ jobs:
       BOT_TARGET_USD: "500"
       BOT_INTERVAL_SEC: "300"
       BOT_DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+      BOT_VOLUME_TARGET_USD: ${{ inputs.volume_target || '500000' }}
+      BOT_VOLUME_MAX_MINUTES: "240"
+      BOT_VOLUME_MIN_BALANCE_PCT: "50"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
