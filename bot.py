@@ -150,6 +150,37 @@ def volume_cycle_plan(
     return per_pair, per_pair * pair_count
 
 
+# Volume-mode sell settlement polling. A filled buy's base credit can lag
+# the terminal order status by seconds (live run 51236741567: sells ~1.5s
+# after buys saw available=0 for 3 of 5 pairs), so _volume_sell polls the
+# available balance before selling instead of reading it exactly once.
+VOLUME_SELL_POLL_TIMEOUT_SEC = 60.0
+VOLUME_SELL_POLL_INTERVAL_SEC = 2.5
+VOLUME_SELL_ATTEMPTS = 3
+VOLUME_SELL_RETRY_DELAY_SEC = 5.0
+# Held (unsold) base is valued at its buy cost with this haircut when the
+# volume floor is checked, so a temporarily uncredited/unsold position does
+# not trip the floor while its value is still there, but fees/slippage and
+# a price dip are not ignored either.
+VOLUME_HELD_VALUE_HAIRCUT_PCT = Decimal("5")
+
+
+def held_value_usd(pending: dict[str, tuple[Decimal, Decimal]]) -> Decimal:
+    """Estimated USD value of unsold base: {symbol: (qty, buy_cost_usd)}."""
+    keep = (Decimal("100") - VOLUME_HELD_VALUE_HAIRCUT_PCT) / Decimal("100")
+    return sum((cost for _qty, cost in pending.values()), Decimal("0")) * keep
+
+
+def floor_breached(usdt: Decimal, pending: dict[str, tuple[Decimal, Decimal]], floor: Decimal) -> bool:
+    """True only when USDT + haircut held-base value is below the floor.
+
+    USDT alone dips far below the floor mid-cycle (it is deployed into
+    base), so checking USDT only stops the run on a settlement lag rather
+    than on a real loss.
+    """
+    return usdt + held_value_usd(pending) < floor
+
+
 def estimate_cycles_remaining(remaining_usd: Decimal, cycle_volume_usd: Decimal) -> int | None:
     """Cycles still needed at the given per-cycle volume (None if unknown)."""
     if remaining_usd <= 0:
@@ -475,31 +506,97 @@ class Bot:
             raise RuntimeError(f"{symbol} buy {cid} filled $0 (status={order.status})")
         return filled, self._net_base_received(order)
 
-    async def _volume_sell(self, symbol: str, net_base: Decimal, cid: str) -> Decimal:
-        """Market-sell the base received this cycle; returns filled_quote."""
+    async def wait_available(
+        self,
+        asset: str,
+        expected: Decimal,
+        *,
+        timeout: float = VOLUME_SELL_POLL_TIMEOUT_SEC,
+        interval: float = VOLUME_SELL_POLL_INTERVAL_SEC,
+    ) -> Decimal:
+        """Poll available balance until the buy's base credit lands.
+
+        Returns as soon as available covers `expected` (within 0.1%, for
+        fee/rounding dust); if only part has landed by the timeout, returns
+        whatever is there so the caller can sell that part. The daily mode
+        never needed this: its sells happen minutes after its buys.
+        """
+        deadline = time.monotonic() + timeout
+        available_base = await self.available(asset)
+        while available_base < expected * Decimal("0.999"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(interval, remaining))
+            available_base = await self.available(asset)
+        return available_base
+
+    async def _volume_sell(
+        self,
+        symbol: str,
+        net_base: Decimal,
+        cid: str,
+        *,
+        poll_timeout: float = VOLUME_SELL_POLL_TIMEOUT_SEC,
+        poll_interval: float = VOLUME_SELL_POLL_INTERVAL_SEC,
+        attempts: int = VOLUME_SELL_ATTEMPTS,
+        retry_delay: float = VOLUME_SELL_RETRY_DELAY_SEC,
+    ) -> tuple[Decimal, Decimal]:
+        """Market-sell the base received this cycle.
+
+        Returns (filled_quote, sold_qty). Waits for the base credit to
+        settle before selling, sells min(available, net_base), and retries
+        a few times (fresh client_order_id per attempt) when the balance
+        is still 0, the create call fails, or the sell ends terminal
+        without filling. An order whose outcome is unknown is NOT retried
+        (it might still fill; a retry could double-sell).
+        """
         pair = self.pairs_info[symbol]
         step = Decimal(str(pair.get("stepSize") or pair.get("step_size") or "0.00000001"))
         base_asset = symbol.split("-", 1)[0]
-        available_base = await self.available(base_asset)
-        qty = align_down(min(net_base, available_base), step)
-        if qty <= 0:
-            raise RuntimeError(
-                f"{symbol} sell {cid}: nothing to sell "
-                f"(net_base={fmt(net_base)}, available={fmt(available_base)})"
+        last_error: Exception | None = None
+        for attempt in range(1, attempts + 1):
+            # First attempt gets the full settlement window; retries are
+            # shorter because the credit has already had time to land.
+            timeout = poll_timeout if attempt == 1 else min(poll_timeout, 20.0)
+            available_base = await self.wait_available(
+                base_asset, net_base, timeout=timeout, interval=poll_interval
             )
-        await self.client.orders.create(
-            symbol=symbol,
-            side="sell",
-            order_type="market",
-            tif="ioc",
-            qty=fmt(qty),
-            client_order_id=cid,
-        )
-        order = await self.wait_terminal(cid)
-        if order is None or order.cum_quote() <= 0:
-            status = order.status if order else "unknown"
-            raise RuntimeError(f"{symbol} sell {cid} did not fill (status={status})")
-        return order.cum_quote()
+            qty = align_down(min(net_base, available_base), step)
+            if qty <= 0:
+                last_error = RuntimeError(
+                    f"{symbol} sell {cid}: nothing to sell "
+                    f"(net_base={fmt(net_base)}, available={fmt(available_base)})"
+                )
+                log(f"{last_error} (attempt {attempt}/{attempts})")
+            else:
+                attempt_cid = cid if attempt == 1 else f"{cid}-{attempt}"
+                try:
+                    await self.client.orders.create(
+                        symbol=symbol,
+                        side="sell",
+                        order_type="market",
+                        tif="ioc",
+                        qty=fmt(qty),
+                        client_order_id=attempt_cid,
+                    )
+                except Exception as exc:  # e.g. balance not yet spendable
+                    last_error = exc
+                    log(f"{symbol} sell {attempt_cid} create failed: {exc} (attempt {attempt}/{attempts})")
+                else:
+                    order = await self.wait_terminal(attempt_cid)
+                    if order is not None and order.cum_quote() > 0:
+                        return order.cum_quote(), qty
+                    status = order.status if order else "unknown"
+                    last_error = RuntimeError(
+                        f"{symbol} sell {attempt_cid} did not fill (status={status})"
+                    )
+                    if order is None or status not in TERMINAL:
+                        raise last_error  # outcome unknown; never double-sell
+                    log(f"{last_error} (attempt {attempt}/{attempts})")
+            if attempt < attempts:
+                await asyncio.sleep(retry_delay)
+        raise RuntimeError(f"{symbol} sell {cid} failed after {attempts} attempt(s): {last_error}")
 
     def volume_dry_run_plan(self) -> None:
         """Print the volume plan with an assumed balance; places no orders."""
@@ -522,7 +619,7 @@ class Bot:
             f"DRY RUN: ~{cycles} cycle(s) needed; at 20-40s/cycle that is "
             f"~{cycles * 20 // 60}-{cycles * 40 // 60} min "
             f"(budget {self.cfg.volume_max_minutes} min). "
-            f"Stop floor: USDT < {fmt(self.cfg.volume_min_balance_pct)}% of "
+            f"Stop floor: equity (USDT + held base) < {fmt(self.cfg.volume_min_balance_pct)}% of "
             f"${fmt(usdt)} = ${fmt(usdt * self.cfg.volume_min_balance_pct / 100)}."
         )
         cumulative = Decimal("0")
@@ -535,6 +632,40 @@ class Bot:
             )
         if cycles > 3:
             log(f"DRY RUN: ... cycles 4-{cycles} identical until target/time/floor stop.")
+
+    async def _sell_held(
+        self,
+        held: list[tuple[str, Decimal, Decimal]],
+        cid_for,
+        label: str,
+    ) -> tuple[Decimal, dict[str, tuple[Decimal, Decimal]]]:
+        """Sell held base in parallel.
+
+        `held` is [(symbol, qty, buy_cost_usd)]; returns (filled_quote,
+        still_pending) where still_pending maps symbol -> (qty, cost) for
+        whatever could not be sold (full qty on failure, remainder on a
+        partial-credit sell), cost scaled to the unsold fraction.
+        """
+        if not held:
+            return Decimal("0"), {}
+        sells = await asyncio.gather(
+            *(self._volume_sell(symbol, qty, cid_for(symbol)) for symbol, qty, _cost in held),
+            return_exceptions=True,
+        )
+        filled_total = Decimal("0")
+        pending: dict[str, tuple[Decimal, Decimal]] = {}
+        for (symbol, qty, cost), result in zip(held, sells):
+            if isinstance(result, BaseException):
+                log(f"{label} {symbol} sell failed: {result} (base stays held)")
+                pending[symbol] = (qty, cost)
+            else:
+                filled, sold_qty = result
+                filled_total += filled
+                remainder = qty - sold_qty
+                if remainder > 0:
+                    pending[symbol] = (remainder, cost * remainder / qty)
+                    log(f"{label} {symbol} sold part; {fmt(remainder)} base still held")
+        return filled_total, pending
 
     async def volume_loop(self) -> None:
         pairs = list(self.cfg.volume_pairs)
@@ -554,7 +685,8 @@ class Bot:
         log(
             f"Volume mode: target=${fmt(self.cfg.volume_target_usd)} pairs={pairs} "
             f"start USDT=${fmt(start_usdt)} floor=${fmt(floor)} "
-            f"({fmt(self.cfg.volume_min_balance_pct)}%) max={self.cfg.volume_max_minutes}min "
+            f"({fmt(self.cfg.volume_min_balance_pct)}% of start, checked on "
+            f"USDT + held-base value) max={self.cfg.volume_max_minutes}min "
             f"run_tag=v{run_tag}"
         )
         if start_usdt <= 0:
@@ -562,14 +694,34 @@ class Bot:
         cumulative = Decimal("0")
         zero_streak = 0
         cycle = 0
+        # Base bought but not yet sold (settlement lag / failed sell):
+        # symbol -> (qty, buy_cost_usd). Retried at the next cycle start,
+        # and counted (haircut) toward the floor so a lag does not stop
+        # the run while the value is still held in base.
+        pending: dict[str, tuple[Decimal, Decimal]] = {}
         stop_reason = "target reached"
         while cumulative < self.cfg.volume_target_usd:
             if time.monotonic() >= deadline:
                 stop_reason = f"time budget {self.cfg.volume_max_minutes}min exhausted"
                 break
+            if pending:
+                recovered, pending = await self._sell_held(
+                    [(s, qty, cost) for s, (qty, cost) in pending.items()],
+                    lambda s: volume_client_order_id(run_tag, cycle + 1, s, "sell") + "-r",
+                    f"Cycle {cycle + 1} recovery",
+                )
+                cumulative += recovered
+                if recovered > 0:
+                    log(f"Recovery sell before cycle {cycle + 1}: volume=${fmt(recovered)}")
+                if cumulative >= self.cfg.volume_target_usd:
+                    break
             usdt = await self.available("USDT")
-            if usdt < floor:
-                stop_reason = f"USDT ${fmt(usdt)} below floor ${fmt(floor)}"
+            if floor_breached(usdt, pending, floor):
+                stop_reason = (
+                    f"equity ${fmt(usdt + held_value_usd(pending))} "
+                    f"(USDT ${fmt(usdt)} + held ${fmt(held_value_usd(pending))}) "
+                    f"below floor ${fmt(floor)}"
+                )
                 break
             per_pair, deployed = volume_cycle_plan(usdt, len(pairs))
             if per_pair < Decimal("1"):
@@ -589,7 +741,7 @@ class Bot:
                 return_exceptions=True,
             )
             cycle_volume = Decimal("0")
-            held: list[tuple[str, Decimal]] = []
+            held: list[tuple[str, Decimal, Decimal]] = []
             for symbol, result in zip(pairs, buys):
                 if isinstance(result, BaseException):
                     log(f"Cycle {cycle} {symbol} buy failed: {result}")
@@ -597,24 +749,18 @@ class Bot:
                     filled, net_base = result
                     cycle_volume += filled
                     if net_base > 0:
-                        held.append((symbol, net_base))
-            if held:
-                sells = await asyncio.gather(
-                    *(
-                        self._volume_sell(
-                            symbol,
-                            net_base,
-                            volume_client_order_id(run_tag, cycle, symbol, "sell"),
-                        )
-                        for symbol, net_base in held
-                    ),
-                    return_exceptions=True,
-                )
-                for (symbol, _), result in zip(held, sells):
-                    if isinstance(result, BaseException):
-                        log(f"Cycle {cycle} {symbol} sell failed: {result} (base stays held; convert next run)")
-                    else:
-                        cycle_volume += result
+                        held.append((symbol, net_base, filled))
+            sell_volume, new_pending = await self._sell_held(
+                held,
+                lambda s: volume_client_order_id(run_tag, cycle, s, "sell"),
+                f"Cycle {cycle}",
+            )
+            cycle_volume += sell_volume
+            # Merge unsold remainder into pending (same symbol may already
+            # have an older unsold lot from a previous cycle).
+            for symbol, (qty, cost) in new_pending.items():
+                old_qty, old_cost = pending.get(symbol, (Decimal("0"), Decimal("0")))
+                pending[symbol] = (old_qty + qty, old_cost + cost)
             cumulative += cycle_volume
             duration = time.monotonic() - started
             usdt_after = await self.available("USDT")
@@ -623,7 +769,8 @@ class Bot:
             log(
                 f"Cycle {cycle}: volume=${fmt(cycle_volume)} "
                 f"cumulative=${fmt(cumulative)}/${fmt(self.cfg.volume_target_usd)} "
-                f"USDT=${fmt(usdt_after)} duration={duration:.1f}s "
+                f"USDT=${fmt(usdt_after)} held=${fmt(held_value_usd(pending))} "
+                f"duration={duration:.1f}s "
                 f"est. cycles left={est if est is not None else '?'}"
             )
             if cycle_volume <= 0:
@@ -635,10 +782,26 @@ class Bot:
                 zero_streak = 0
             if cumulative < self.cfg.volume_target_usd:
                 await asyncio.sleep(2)  # gentle pacing against rate limits
+        if pending:
+            # One last recovery attempt so the run does not end holding
+            # base that merely settled late; convert next run is the
+            # fallback if this still fails.
+            recovered, pending = await self._sell_held(
+                [(s, qty, cost) for s, (qty, cost) in pending.items()],
+                lambda s: volume_client_order_id(run_tag, cycle + 1, s, "sell") + "-f",
+                "Final recovery",
+            )
+            cumulative += recovered
+            if pending:
+                log(
+                    f"Still holding {[s for s in pending]} "
+                    f"(~${fmt(held_value_usd(pending))}); convert at next run start."
+                )
         log(
             f"Volume done: {stop_reason}. cycles={cycle} "
             f"cumulative=${fmt(cumulative)}/${fmt(self.cfg.volume_target_usd)} "
-            f"USDT start=${fmt(start_usdt)} end=${fmt(await self.available('USDT'))}"
+            f"USDT start=${fmt(start_usdt)} end=${fmt(await self.available('USDT'))} "
+            f"held=${fmt(held_value_usd(pending))}"
         )
 
     async def trade_batch(self, states: list[PairState]) -> None:
