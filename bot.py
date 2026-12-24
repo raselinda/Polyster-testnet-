@@ -824,7 +824,7 @@ class Bot:
         return Decimal(str(pair.get("stepSize") or pair.get("step_size") or "0.00000001"))
 
     async def _maker_order(self, symbol: str, side: str, qty: Decimal,
-                           price: Decimal, cid: str, wait_sec: float = 45.0):
+                           price: Decimal, cid: str, wait_sec: float = 15.0):
         """Post-only limit order; cancel whatever is unfilled after wait_sec."""
         await self.client.orders.create(
             symbol=symbol, side=side, order_type="limit", tif="gtc",
@@ -838,7 +838,7 @@ class Bot:
             order = result.order
             if order is not None and order.status in TERMINAL:
                 return order
-            await asyncio.sleep(3)
+            await asyncio.sleep(1.5)
         try:
             await self.client.orders.cancel(key=ClientOrderId(cid))
         except Exception as exc:
@@ -859,7 +859,8 @@ class Bot:
         target = self.cfg.volume_target_usd
         start_usdt = await self.available("USDT")
         run_tag = datetime.now(UTC).strftime("%y%m%d%H%M%S")
-        deadline = time.monotonic() + 35 * 60
+        budget_min = min(330, max(35, int(target / Decimal("20000")) * 6))
+        deadline = time.monotonic() + budget_min * 60
         max_loss = max(Decimal("75"), start_usdt * Decimal("0.02"))
         try:
             rates = await self.client.fees.get_spot_fee_rates()
@@ -880,10 +881,10 @@ class Bot:
         stop_reason = "target reached"
         while maker_volume < target:
             if time.monotonic() >= deadline:
-                stop_reason = "35min test budget exhausted"
+                stop_reason = f"{budget_min}min budget exhausted"
                 break
-            if cycle >= 12:
-                stop_reason = "12 cycle cap reached"
+            if cycle >= 2000:
+                stop_reason = "2000 cycle cap reached"
                 break
             usdt = await self.available("USDT")
             if start_usdt - usdt > max_loss:
@@ -930,7 +931,7 @@ class Bot:
             async def maker_sell(symbol: str, net_base: Decimal, cost: Decimal):
                 base_asset = symbol.split("-", 1)[0]
                 available_base = await self.wait_available(base_asset, net_base,
-                                                           timeout=30.0)
+                                                           timeout=30.0, interval=1.0)
                 qty = align_down(min(net_base, available_base), self._step(symbol))
                 if qty <= 0:
                     return symbol, Decimal("0"), Decimal("0"), net_base, cost
