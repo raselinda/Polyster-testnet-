@@ -804,6 +804,187 @@ class Bot:
             f"held=${fmt(held_value_usd(pending))}"
         )
 
+    # --- Maker post-only drag test -------------------------------------
+    async def _best_bid_ask(self, symbol: str) -> tuple[Decimal, Decimal] | None:
+        book = await self.client.orderbook.get(symbol=symbol, depth=5)
+        if not book.available or not book.bids or not book.asks:
+            return None
+        bid = book.bids[0].price
+        ask = book.asks[0].price
+        if bid is None or ask is None:
+            return None
+        return Decimal(bid.format()), Decimal(ask.format())
+
+    def _tick(self, symbol: str) -> Decimal:
+        pair = self.pairs_info[symbol]
+        return Decimal(str(pair.get("tickSize") or pair.get("tick_size") or "0.01"))
+
+    def _step(self, symbol: str) -> Decimal:
+        pair = self.pairs_info[symbol]
+        return Decimal(str(pair.get("stepSize") or pair.get("step_size") or "0.00000001"))
+
+    async def _maker_order(self, symbol: str, side: str, qty: Decimal,
+                           price: Decimal, cid: str, wait_sec: float = 45.0):
+        """Post-only limit order; cancel whatever is unfilled after wait_sec."""
+        await self.client.orders.create(
+            symbol=symbol, side=side, order_type="limit", tif="gtc",
+            qty=fmt(qty), price=fmt(price), post_only=True,
+            client_order_id=cid,
+        )
+        deadline = time.monotonic() + wait_sec
+        order = None
+        while time.monotonic() < deadline:
+            result = await self.client.orders.get(key=ClientOrderId(cid))
+            order = result.order
+            if order is not None and order.status in TERMINAL:
+                return order
+            await asyncio.sleep(3)
+        try:
+            await self.client.orders.cancel(key=ClientOrderId(cid))
+        except Exception as exc:
+            log(f"Maker {symbol} {side} cancel {cid}: {exc}")
+        return await self.wait_terminal(cid, timeout=30.0)
+
+    async def maker_test(self) -> None:
+        """Measure maker post-only drag on a small volume target.
+
+        Cycles: post-only buy improving best bid by one tick (when the
+        spread allows), wait, cancel unfilled; post-only sell improving
+        best ask by one tick, wait, cancel unfilled; market-sell any
+        remainder so the test ends flat. Only maker fills count toward
+        the target; taker cleanup volume is reported separately.
+        No claim/convert: this measures drag on the current USDT balance.
+        """
+        pairs = list(self.cfg.volume_pairs)
+        target = self.cfg.volume_target_usd
+        start_usdt = await self.available("USDT")
+        run_tag = datetime.now(UTC).strftime("%y%m%d%H%M%S")
+        deadline = time.monotonic() + 35 * 60
+        max_loss = max(Decimal("75"), start_usdt * Decimal("0.02"))
+        try:
+            rates = await self.client.fees.get_spot_fee_rates()
+            for rate in rates.fee_rates:
+                if rate.symbol in pairs:
+                    log(f"Fee {rate.symbol}: maker={rate.maker_fee_rate_percent}% "
+                        f"taker={rate.taker_fee_rate_percent}% vip={rate.vip_tier}")
+        except Exception as exc:
+            log(f"Fee rates unavailable: {exc}")
+        log(f"Maker test: target maker volume=${fmt(target)} pairs={pairs} "
+            f"start USDT=${fmt(start_usdt)} max_loss=${fmt(max_loss)} run_tag=m{run_tag}")
+        if start_usdt <= 0:
+            raise RuntimeError("Maker test: USDT balance is $0.")
+        maker_volume = Decimal("0")
+        taker_volume = Decimal("0")
+        placed_quote = Decimal("0")
+        cycle = 0
+        stop_reason = "target reached"
+        while maker_volume < target:
+            if time.monotonic() >= deadline:
+                stop_reason = "35min test budget exhausted"
+                break
+            if cycle >= 12:
+                stop_reason = "12 cycle cap reached"
+                break
+            usdt = await self.available("USDT")
+            if start_usdt - usdt > max_loss:
+                stop_reason = f"loss stop: USDT ${fmt(usdt)} vs start ${fmt(start_usdt)}"
+                break
+            per_pair, _deployed = volume_cycle_plan(usdt, len(pairs))
+            if per_pair < Decimal("10"):
+                stop_reason = f"USDT ${fmt(usdt)} too small"
+                break
+            cycle += 1
+            # Maker buys in parallel.
+            async def maker_buy(symbol: str):
+                ba = await self._best_bid_ask(symbol)
+                if ba is None:
+                    raise RuntimeError(f"{symbol}: orderbook unavailable")
+                bid, ask = ba
+                tick = self._tick(symbol)
+                price = bid + tick if ask - bid > tick else bid
+                qty = align_down(per_pair / price, self._step(symbol))
+                if qty <= 0:
+                    raise RuntimeError(f"{symbol}: qty rounds to 0")
+                cid = f"m{run_tag}-{cycle:02d}-{symbol.split('-')[0].lower()}-b"
+                order = await self._maker_order(symbol, "buy", qty, price, cid)
+                return symbol, price, qty, order
+            buys = await asyncio.gather(*(maker_buy(s) for s in pairs),
+                                        return_exceptions=True)
+            held: list[tuple[str, Decimal, Decimal]] = []
+            cycle_maker = Decimal("0")
+            for symbol, result in zip(pairs, buys):
+                if isinstance(result, BaseException):
+                    log(f"Maker cycle {cycle} {symbol} buy failed: {result}")
+                    continue
+                _sym, price, qty, order = result
+                placed_quote += qty * price
+                filled = order.cum_quote() if order else Decimal("0")
+                net_base = self._net_base_received(order) if order else Decimal("0")
+                cycle_maker += filled
+                log(f"Maker cycle {cycle} {symbol} buy @{fmt(price)} "
+                    f"filled=${fmt(filled)}/${fmt(qty * price)} "
+                    f"status={order.status if order else 'unknown'}")
+                if net_base > 0:
+                    held.append((symbol, net_base, filled))
+            # Maker sells in parallel; taker cleanup for remainders.
+            async def maker_sell(symbol: str, net_base: Decimal, cost: Decimal):
+                base_asset = symbol.split("-", 1)[0]
+                available_base = await self.wait_available(base_asset, net_base,
+                                                           timeout=30.0)
+                qty = align_down(min(net_base, available_base), self._step(symbol))
+                if qty <= 0:
+                    return symbol, Decimal("0"), Decimal("0"), net_base, cost
+                ba = await self._best_bid_ask(symbol)
+                if ba is None:
+                    raise RuntimeError(f"{symbol}: orderbook unavailable")
+                bid, ask = ba
+                tick = self._tick(symbol)
+                price = ask - tick if ask - bid > tick else ask
+                cid = f"m{run_tag}-{cycle:02d}-{symbol.split('-')[0].lower()}-s"
+                order = await self._maker_order(symbol, "sell", qty, price, cid)
+                filled = order.cum_quote() if order else Decimal("0")
+                sold_qty = (order.cum_qty.as_decimal()
+                            if order is not None and order.cum_qty is not None
+                            else Decimal("0"))
+                log(f"Maker cycle {cycle} {symbol} sell @{fmt(price)} "
+                    f"filled=${fmt(filled)} status={order.status if order else 'unknown'}")
+                remainder = qty - sold_qty
+                taker_filled = Decimal("0")
+                if remainder > 0:
+                    taker_filled, _sold = await self._volume_sell(
+                        symbol, remainder, cid + "-t")
+                    log(f"Maker cycle {cycle} {symbol} taker cleanup "
+                        f"sold remainder for ${fmt(taker_filled)}")
+                    remainder = Decimal("0")
+                return symbol, filled, taker_filled, remainder, cost
+            sells = await asyncio.gather(
+                *(maker_sell(s, q, c) for s, q, c in held),
+                return_exceptions=True)
+            for result in sells:
+                if isinstance(result, BaseException):
+                    log(f"Maker cycle {cycle} sell failed: {result} (base may stay held)")
+                    continue
+                _sym, filled, taker_filled, _rem, _cost = result
+                cycle_maker += filled
+                taker_volume += taker_filled
+            maker_volume += cycle_maker
+            usdt_after = await self.available("USDT")
+            log(f"Maker cycle {cycle}: maker volume=${fmt(cycle_maker)} "
+                f"cumulative=${fmt(maker_volume)}/${fmt(target)} "
+                f"USDT=${fmt(usdt_after)} (start ${fmt(start_usdt)})")
+            if cycle_maker <= 0:
+                stop_reason = "zero maker fills in a full cycle; book flow too thin"
+                break
+        end_usdt = await self.available("USDT")
+        drag = start_usdt - end_usdt
+        drag_pct = (drag / maker_volume * 100) if maker_volume > 0 else Decimal("0")
+        fill_rate = (maker_volume / (placed_quote * 2) * 100) if placed_quote > 0 else Decimal("0")
+        log(f"Maker test done: {stop_reason}. cycles={cycle} "
+            f"maker_volume=${fmt(maker_volume)} taker_cleanup=${fmt(taker_volume)} "
+            f"USDT start=${fmt(start_usdt)} end=${fmt(end_usdt)} "
+            f"drag=${fmt(drag)} drag_pct={fmt(drag_pct)}% of maker volume "
+            f"approx_fill_rate={fmt(fill_rate)}%")
+
     async def trade_batch(self, states: list[PairState]) -> None:
         pending = [s for s in states if not s.sold]
         for round_no in range(1, self.cfg.max_rounds + 1):
@@ -869,6 +1050,13 @@ class Bot:
         if mode == "convert":
             await self.convert_all_to_usdt()
             return
+        if mode == "maker-test":
+            if self.cfg.dry_run:
+                log("DRY RUN maker-test: would post-only buy/sell cycles "
+                    f"to maker volume ${fmt(self.cfg.volume_target_usd)}; no orders.")
+                return
+            await self.maker_test()
+            return
         await self.claim_daily()
         if mode == "claim":
             return
@@ -923,10 +1111,11 @@ async def amain() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--mode",
-        choices=["run", "check", "claim", "convert", "volume"],
+        choices=["run", "check", "claim", "convert", "volume", "maker-test"],
         default="run",
         help="run=claim+convert+trade (default), check=read-only, claim=claim only, "
-        "convert=sell all to USDT, volume=claim+convert+round-trip cycles to volume target",
+        "convert=sell all to USDT, volume=claim+convert+round-trip cycles to volume target, "
+        "maker-test=post-only maker drag test to volume target",
     )
     args = parser.parse_args()
     cfg = Config.from_env()
