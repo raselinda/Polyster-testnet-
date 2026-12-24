@@ -824,7 +824,7 @@ class Bot:
         return Decimal(str(pair.get("stepSize") or pair.get("step_size") or "0.00000001"))
 
     async def _maker_order(self, symbol: str, side: str, qty: Decimal,
-                           price: Decimal, cid: str, wait_sec: float = 15.0):
+                           price: Decimal, cid: str, wait_sec: float = 45.0):
         """Post-only limit order; cancel whatever is unfilled after wait_sec."""
         await self.client.orders.create(
             symbol=symbol, side=side, order_type="limit", tif="gtc",
@@ -861,7 +861,7 @@ class Bot:
         run_tag = datetime.now(UTC).strftime("%y%m%d%H%M%S")
         budget_min = min(330, max(35, int(target / Decimal("20000")) * 6))
         deadline = time.monotonic() + budget_min * 60
-        max_loss = max(Decimal("75"), start_usdt * Decimal("0.02"))
+        max_loss = max(Decimal("25"), start_usdt * Decimal("0.01"))
         try:
             rates = await self.client.fees.get_spot_fee_rates()
             for rate in rates.fee_rates:
