@@ -8,16 +8,16 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "run = claim + convert + trade, check = read-only, claim = claim only, convert = sell all to USDT, volume = claim + convert + round-trip cycles to volume target"
+        description: "run = claim + convert + trade, check = read-only, claim = claim only, convert = sell all to USDT, volume = claim + convert + round-trip cycles to volume target, maker-test = post-only maker drag test"
         type: choice
-        options: [check, run, claim, convert, volume]
+        options: [check, run, claim, convert, volume, maker-test]
         default: check
       dry_run:
         description: "Dry run (no claim, no orders)"
         type: boolean
         default: false
       volume_target:
-        description: "Volume mode only: cumulative filled buy+sell volume target in USD"
+        description: "Volume/maker-test: cumulative filled volume target in USD"
         type: string
         default: "500000"
 
