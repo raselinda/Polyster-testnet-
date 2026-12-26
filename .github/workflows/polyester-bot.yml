@@ -4,20 +4,25 @@ on:
   schedule:
     # 07:35 WIB (Asia/Jakarta, UTC+7) = 00:35 UTC, every day.
     # Daily claim resets 00:00 UTC, so this runs 35 minutes after reset.
+    # Scheduled mode is `maker` (claim + convert reward + post-only maker
+    # cycles to the 500k day target, drag-capped, idempotent against a
+    # same-day manual run). GitHub has fired this cron ~6h late several
+    # days running; the bot itself no-ops if the day target is already
+    # met, so a late fire cannot double the volume.
     - cron: "35 0 * * *"
   workflow_dispatch:
     inputs:
       mode:
-        description: "run = claim + convert + trade, check = read-only, claim = claim only, convert = sell all to USDT, volume = claim + convert + round-trip cycles to volume target, maker-test = post-only maker drag test"
+        description: "maker = claim + convert reward + post-only maker cycles to day volume target (scheduled), run = claim + convert + trade, check = read-only, claim = claim only, convert = sell all to USDT, volume = claim + convert + market round-trip cycles, maker-test = post-only maker drag test"
         type: choice
-        options: [check, run, claim, convert, volume, maker-test]
+        options: [check, maker, run, claim, convert, volume, maker-test]
         default: check
       dry_run:
         description: "Dry run (no claim, no orders)"
         type: boolean
         default: false
       volume_target:
-        description: "Volume/maker-test: cumulative filled volume target in USD"
+        description: "Maker/volume/maker-test: cumulative filled volume target in USD"
         type: string
         default: "500000"
 
@@ -32,8 +37,8 @@ permissions:
 jobs:
   bot:
     runs-on: ubuntu-latest
-    # Worst case: pairs run one-by-one (small balance): 5 pairs x 9 waits x 5m
-    # = ~3h45m plus orders. 300m stays under the 6h GitHub Actions limit.
+    # Maker budget is BOT_VOLUME_MAX_MINUTES (240m) plus claim/convert and
+    # final recovery; 300m stays under the 6h GitHub Actions limit.
     timeout-minutes: 300
     env:
       POLYESTER_API_KEY_ID: ${{ secrets.POLYESTER_API_KEY_ID || secrets.POLYSTER_API_KEY_ID }}
@@ -47,6 +52,8 @@ jobs:
       BOT_VOLUME_TARGET_USD: ${{ inputs.volume_target || '500000' }}
       BOT_VOLUME_MAX_MINUTES: "240"
       BOT_VOLUME_MIN_BALANCE_PCT: "50"
+      BOT_MAKER_WAIT_SEC: "45"
+      BOT_MAKER_MAX_DRAG_USD: "300"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -55,4 +62,4 @@ jobs:
       - name: Install official Polyester Python SDK (pinned)
         run: pip install -r requirements.txt
       - name: Run bot
-        run: python bot.py --mode "${{ inputs.mode || 'volume' }}"
+        run: python bot.py --mode "${{ inputs.mode || 'maker' }}"
