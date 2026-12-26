@@ -4,7 +4,18 @@ Bot trading otomatis untuk **Polyester Testnet** (`testnet.polyester.com`),
 jalan tiap hari lewat GitHub Actions. Testnet saja — dana paper, tidak ada
 uang asli, dan environment testnet dikunci di kode (tidak ada switch mainnet).
 
-## Strategi
+## Strategi terjadwal (mode `maker`, sejak 27 Des 2026)
+
+Jadwal 07.35 WIB menjalankan mode `maker`: claim daily reward, convert hanya
+reward yang ter-credit dari claim run itu (holding lama tidak ikut terjual),
+lalu siklus post-only maker (improve best bid/ask 1 tick, tunggu fill 45
+detik per leg, cancel sisa, market-sell remainder) sampai volume terisi hari
+itu mencapai 500k USD. Pengaman: volume hari itu dibaca ulang dari order
+history sebelum trading (run no-op kalau target sudah tercapai, jadi schedule
+yang muncul telat tidak mendobelkan volume), berhenti kalau drag terukur/
+terproyeksi melewati $300 atau equity di bawah 50% saldo awal run, budget
+240 menit. Mode lama (`volume` market, `run`, `maker-test`, dll) tetap bisa
+dipilih manual lewat workflow_dispatch.
 
 | Item | Nilai |
 |---|---|

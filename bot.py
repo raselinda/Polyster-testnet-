@@ -21,6 +21,17 @@ Safety:
   * Every order carries a deterministic client_order_id for the UTC day, and
     progress is rebuilt from order history, so re-running the same day does
     not double-buy or double-sell.
+  * Mode `maker` (the scheduled daily mode): claim, convert only the reward
+    credited by that claim, then post-only maker round trips (improve best
+    bid/ask by one tick, wait BOT_MAKER_WAIT_SEC per leg, cancel unfilled,
+    taker-sell remainders) until the day's filled volume reaches
+    BOT_VOLUME_TARGET_USD. Before trading it rebuilds today's bot volume
+    from order history and exits as a no-op when the target is already met
+    (a late schedule after a manual run cannot double the day), and it
+    stops when measured equity drag passes BOT_MAKER_MAX_DRAG_USD or the
+    drag rate projects past that cap, so a bad book cannot eat the reward.
+  * Mode `maker-test`: the same maker loop without claim/convert, used to
+    measure drag on a small target.
   * BOT_DRY_RUN=1 prints the plan and places no claim and no orders.
   * Secrets come only from environment variables (GitHub Actions secrets).
 """
@@ -66,6 +77,8 @@ class Config:
     volume_max_minutes: int = 240
     volume_min_balance_pct: Decimal = Decimal("50")
     volume_pairs: tuple[str, ...] = DEFAULT_PAIRS
+    maker_wait_sec: float = 45.0
+    maker_max_drag_usd: Decimal = Decimal("300")
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -92,6 +105,8 @@ class Config:
             volume_max_minutes=env_int("BOT_VOLUME_MAX_MINUTES", 240),
             volume_min_balance_pct=env_decimal("BOT_VOLUME_MIN_BALANCE_PCT", "50"),
             volume_pairs=volume_pairs,
+            maker_wait_sec=float(env_decimal("BOT_MAKER_WAIT_SEC", "45")),
+            maker_max_drag_usd=env_decimal("BOT_MAKER_MAX_DRAG_USD", "300"),
         )
         if len(cfg.pairs) != 5:
             raise SystemExit(f"BOT_PAIRS must list exactly 5 pairs, got {cfg.pairs}")
@@ -107,6 +122,10 @@ class Config:
             raise SystemExit("BOT_VOLUME_MIN_BALANCE_PCT must be 0..100")
         if not cfg.volume_pairs or len(set(cfg.volume_pairs)) != len(cfg.volume_pairs):
             raise SystemExit(f"BOT_VOLUME_PAIRS must list unique pairs, got {cfg.volume_pairs}")
+        if not 5 <= cfg.maker_wait_sec <= 120:
+            raise SystemExit("BOT_MAKER_WAIT_SEC must be 5..120")
+        if cfg.maker_max_drag_usd <= 0:
+            raise SystemExit("BOT_MAKER_MAX_DRAG_USD must be > 0")
         return cfg
 
 
@@ -133,6 +152,70 @@ def volume_client_order_id(run_tag: str, cycle: int, symbol: str, side: str) -> 
     the daily mode's `p<tag>-...` ids or convert's `p<tag>-<asset>-x...`."""
     base = symbol.split("-", 1)[0].lower()
     return f"v{run_tag}-{cycle:04d}-{base}-{side[0]}"
+
+
+def maker_client_order_id(run_tag: str, cycle: int, symbol: str, side: str) -> str:
+    """Maker-mode id; `k` prefix + yymmddHHMMSS run tag, so today's maker
+    volume is recognisable in order history and a same-day rerun (cycle
+    numbers restart) cannot collide with the earlier run's ids."""
+    base = symbol.split("-", 1)[0].lower()
+    return f"k{run_tag}-{cycle:04d}-{base}-{side[0]}"
+
+
+# Bot volume order-id prefixes carrying a yymmdd run tag: v = market volume,
+# m = maker-test, k = scheduled maker. Daily/convert ids (p<yyyymmdd>-...)
+# are deliberately excluded: they are not volume-mode fills.
+BOT_VOLUME_CID_PREFIXES = ("v", "m", "k")
+
+
+def today_bot_volume(orders, yymmdd: str) -> Decimal:
+    """Filled quote volume from today's bot volume/maker orders.
+
+    Pure helper over order-history rows (objects with client_order_id and
+    cum_quote()). Only ids stamped with today's UTC date count, so a late
+    schedule sees the manual morning run's fills and does not repeat them.
+    Manual trades outside the bot are not counted.
+    """
+    total = Decimal("0")
+    for order in orders:
+        cid = getattr(order, "client_order_id", "") or ""
+        if len(cid) > 7 and cid[0] in BOT_VOLUME_CID_PREFIXES and cid[1:7] == yymmdd:
+            total += order.cum_quote()
+    return total
+
+
+# Drag projection needs a minimum sample before the rate means anything;
+# below it only the hard cap applies.
+DRAG_PROJECTION_MIN_VOLUME_USD = Decimal("50000")
+
+
+def drag_guard_stop(
+    drag_usd: Decimal,
+    volume_done_usd: Decimal,
+    day_target_usd: Decimal,
+    max_drag_usd: Decimal,
+) -> str | None:
+    """Stop reason when measured drag breaks the daily safety budget.
+
+    Hard stop once drag itself passes the cap; earlier projection stop
+    once at least $50k of volume shows a drag rate that would pass the
+    cap by the time the day target is reached. The cap ($300 default)
+    sits below the typical ~$500 daily reward and above the projected
+    maker drag, so hitting it means the book is not behaving like the
+    maker test and continuing would risk a net-negative day.
+    """
+    if drag_usd > max_drag_usd:
+        return f"drag cap: measured drag ${fmt(drag_usd)} > cap ${fmt(max_drag_usd)}"
+    if drag_usd > 0 and volume_done_usd >= DRAG_PROJECTION_MIN_VOLUME_USD:
+        projected = drag_usd / volume_done_usd * day_target_usd
+        if projected > max_drag_usd:
+            return (
+                f"drag projection: ${fmt(drag_usd)} drag on "
+                f"${fmt(volume_done_usd)} volume projects to "
+                f"${fmt(projected)} at target ${fmt(day_target_usd)}, "
+                f"past cap ${fmt(max_drag_usd)}"
+            )
+    return None
 
 
 def volume_cycle_plan(
@@ -259,7 +342,8 @@ class Bot:
                 return Decimal(format_ledger_u128(row.available))
         return Decimal("0")
 
-    async def claim_daily(self) -> None:
+    async def claim_daily(self) -> dict[str, Decimal]:
+        """Claim today's reward if available; returns {asset: amount}."""
         status = await self.client.daily_claims.get_status()
         def reward_text(r) -> str:
             try:
@@ -270,10 +354,20 @@ class Bot:
 
         rewards = ", ".join(reward_text(r) for r in status.rewards)
         log(f"Daily claim state={status.state} rewards=[{rewards}] reset_at={status.reset_at}")
+        reward_amounts: dict[str, Decimal] = {}
+        for r in status.rewards:
+            try:
+                if r.amount:
+                    reward_amounts[r.asset_code] = (
+                        reward_amounts.get(r.asset_code, Decimal("0"))
+                        + r.amount.as_decimal()
+                    )
+            except Exception:
+                pass
         if status.state == "available":
             if self.cfg.dry_run:
                 log("DRY RUN: would claim daily reward now")
-                return
+                return reward_amounts
             claim = await self.client.daily_claims.claim()
             log(f"Daily claim submitted: state={claim.state} claim_id={claim.claim_id}")
             # Give the payout a moment to land before reading balances.
@@ -287,6 +381,98 @@ class Bot:
             log("Daily reward already claimed today; continuing to trading")
         else:
             log("No daily reward available today; continuing with existing balance")
+        return reward_amounts
+
+    async def snapshot_balances(self) -> dict[str, Decimal]:
+        balances = await self.client.balances.list()
+        by_id = {int(row.asset_id): row for row in balances.balances}
+        snap: dict[str, Decimal] = {}
+        for asset, asset_id in self.asset_ids.items():
+            row = by_id.get(asset_id)
+            snap[asset] = (
+                Decimal(format_ledger_u128(row.available)) if row is not None
+                else Decimal("0")
+            )
+        return snap
+
+    async def convert_reward_delta(
+        self, before: dict[str, Decimal], caps: dict[str, Decimal]
+    ) -> Decimal:
+        """Convert only what this run's claim credited; returns USDT proceeds.
+
+        Sells min(balance increase since the pre-claim snapshot, reward
+        amount) per asset, so a pre-existing holding is never swept. If
+        the reward was already claimed before this run, the delta is ~0
+        and the assets are left untouched (logged), trading proceeds on
+        the existing USDT.
+        """
+        enabled_values = {"ENABLED", "PAIR_STATUS_ENABLED", "1"}
+        after = await self.snapshot_balances()
+        proceeds = Decimal("0")
+        for asset in sorted(after):
+            if asset == "USDT":
+                continue
+            delta = after[asset] - before.get(asset, Decimal("0"))
+            cap = caps.get(asset)
+            qty_wanted = min(delta, cap) if cap is not None else delta
+            if qty_wanted <= 0:
+                if after[asset] > 0:
+                    log(f"Convert: leave {fmt(after[asset])} {asset} untouched "
+                        f"(not credited by this run's claim)")
+                continue
+            symbol = f"{asset}-USDT"
+            pair = self.pairs_info.get(symbol)
+            if pair is None or str(pair.get("status", "")).upper() not in enabled_values:
+                log(f"Convert: skip {asset} (no enabled {symbol} pair)")
+                continue
+            step = Decimal(str(pair.get("stepSize") or pair.get("step_size") or "0.00000001"))
+            qty = align_down(min(qty_wanted, after[asset]), step)
+            if qty <= 0:
+                continue
+            if self.cfg.dry_run:
+                log(f"DRY RUN: would market-sell {fmt(qty)} {asset} -> USDT via {symbol}")
+                continue
+            cid = f"p{self.tag}-{asset.lower()}-x{datetime.now(UTC).strftime('%H%M%S')}"
+            try:
+                await self.client.orders.create(
+                    symbol=symbol, side="sell", order_type="market", tif="ioc",
+                    qty=fmt(qty), client_order_id=cid,
+                )
+                order = await self.wait_terminal(cid)
+                if order is not None and order.status == "filled":
+                    proceeds += order.cum_quote()
+                    log(f"Convert: SOLD {fmt(qty)} {asset} for ~${fmt(order.cum_quote())} USDT")
+                else:
+                    status = order.status if order else "unknown"
+                    log(f"Convert: {asset} sell did not fill (status={status}); continuing")
+            except Exception as exc:
+                log(f"Convert: {asset} sell failed ({exc}); continuing")
+        log(f"Convert done: reward proceeds=${fmt(proceeds)} "
+            f"USDT available=${fmt(await self.available('USDT'))}")
+        return proceeds
+
+    async def today_volume(self) -> Decimal:
+        """Today's filled bot volume from order history (idempotency).
+
+        Paginates the full UTC day; raises on read failure so the caller
+        can fail closed instead of risking a duplicate 500k day.
+        """
+        day_start = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+        yymmdd = day_start.strftime("%y%m%d")
+        orders = []
+        page_token = None
+        for _page in range(50):  # 50 x 100 = 5000 orders, far above a day
+            history = await self.client.orders.list_history(
+                symbols=list(self.cfg.volume_pairs),
+                limit=100,
+                start_ts_ns=int(day_start.timestamp() * 1_000_000_000),
+                page_token=page_token,
+            )
+            orders.extend(history.orders)
+            page_token = getattr(history, "next_page_token", None)
+            if not page_token:
+                break
+        return today_bot_volume(orders, yymmdd)
 
     async def rebuild_state(self) -> dict[str, PairState]:
         """Rebuild today's progress from order history (idempotent re-runs)."""
@@ -845,22 +1031,41 @@ class Bot:
             log(f"Maker {symbol} {side} cancel {cid}: {exc}")
         return await self.wait_terminal(cid, timeout=30.0)
 
-    async def maker_test(self) -> None:
-        """Measure maker post-only drag on a small volume target.
+    async def maker_loop(
+        self,
+        target: Decimal,
+        *,
+        scheduled: bool,
+        already_today: Decimal = Decimal("0"),
+    ) -> None:
+        """Post-only maker round trips toward a filled-volume target.
 
         Cycles: post-only buy improving best bid by one tick (when the
-        spread allows), wait, cancel unfilled; post-only sell improving
-        best ask by one tick, wait, cancel unfilled; market-sell any
-        remainder so the test ends flat. Only maker fills count toward
-        the target; taker cleanup volume is reported separately.
-        No claim/convert: this measures drag on the current USDT balance.
+        spread allows), wait cfg.maker_wait_sec, cancel unfilled;
+        post-only sell improving best ask by one tick, wait, cancel
+        unfilled; market-sell any remainder so the cycle ends flat.
+        Maker and taker-cleanup volume are always reported separately.
+
+        scheduled=True (daily mode): taker cleanup counts toward the
+        target (the day target is total filled volume), the time budget
+        is cfg.volume_max_minutes, and the loop stops on the equity
+        floor or when measured/projected drag passes
+        cfg.maker_max_drag_usd. already_today is volume filled earlier
+        today; the drag projection is judged against the full day
+        target (already_today + target).
+
+        scheduled=False (maker-test): only maker fills count toward the
+        target and a small max-loss stop protects the measurement.
         """
         pairs = list(self.cfg.volume_pairs)
-        target = self.cfg.volume_target_usd
         start_usdt = await self.available("USDT")
         run_tag = datetime.now(UTC).strftime("%y%m%d%H%M%S")
-        budget_min = min(330, max(35, int(target / Decimal("20000")) * 6))
+        if scheduled:
+            budget_min = self.cfg.volume_max_minutes
+        else:
+            budget_min = min(330, max(35, int(target / Decimal("20000")) * 6))
         deadline = time.monotonic() + budget_min * 60
+        floor = start_usdt * self.cfg.volume_min_balance_pct / Decimal("100")
         max_loss = max(Decimal("25"), start_usdt * Decimal("0.01"))
         try:
             rates = await self.client.fees.get_spot_fee_rates()
@@ -870,16 +1075,27 @@ class Bot:
                         f"taker={rate.taker_fee_rate_percent}% vip={rate.vip_tier}")
         except Exception as exc:
             log(f"Fee rates unavailable: {exc}")
-        log(f"Maker test: target maker volume=${fmt(target)} pairs={pairs} "
-            f"start USDT=${fmt(start_usdt)} max_loss=${fmt(max_loss)} run_tag=m{run_tag}")
+        label = "Maker" if scheduled else "Maker test"
+        log(f"{label}: target volume=${fmt(target)} pairs={pairs} "
+            f"start USDT=${fmt(start_usdt)} wait={self.cfg.maker_wait_sec:g}s/leg "
+            f"budget={budget_min}min floor=${fmt(floor)} "
+            + (f"max_drag=${fmt(self.cfg.maker_max_drag_usd)} already_today=${fmt(already_today)} "
+               if scheduled else f"max_loss=${fmt(max_loss)} ")
+            + f"run_tag=k{run_tag}")
         if start_usdt <= 0:
-            raise RuntimeError("Maker test: USDT balance is $0.")
+            raise RuntimeError(f"{label}: USDT balance is $0.")
         maker_volume = Decimal("0")
         taker_volume = Decimal("0")
         placed_quote = Decimal("0")
+        pending: dict[str, tuple[Decimal, Decimal]] = {}
         cycle = 0
+        zero_streak = 0
         stop_reason = "target reached"
-        while maker_volume < target:
+
+        def counted() -> Decimal:
+            return maker_volume + (taker_volume if scheduled else Decimal("0"))
+
+        while counted() < target:
             if time.monotonic() >= deadline:
                 stop_reason = f"{budget_min}min budget exhausted"
                 break
@@ -887,9 +1103,33 @@ class Bot:
                 stop_reason = "2000 cycle cap reached"
                 break
             usdt = await self.available("USDT")
-            if start_usdt - usdt > max_loss:
-                stop_reason = f"loss stop: USDT ${fmt(usdt)} vs start ${fmt(start_usdt)}"
+            equity = usdt + held_value_usd(pending)
+            drag = start_usdt - equity
+            if floor_breached(usdt, pending, floor):
+                stop_reason = (f"floor breached: equity ${fmt(equity)} "
+                               f"below floor ${fmt(floor)}")
                 break
+            if scheduled:
+                guard = drag_guard_stop(
+                    drag, already_today + counted(),
+                    already_today + target, self.cfg.maker_max_drag_usd,
+                )
+                if guard:
+                    stop_reason = guard
+                    break
+            elif drag > max_loss:
+                stop_reason = f"loss stop: equity ${fmt(equity)} vs start ${fmt(start_usdt)}"
+                break
+            if pending:
+                recovered, pending = await self._sell_held(
+                    [(s, qty, cost) for s, (qty, cost) in pending.items()],
+                    lambda s: maker_client_order_id(run_tag, cycle + 1, s, "sell") + "-r",
+                    f"Maker recovery before cycle {cycle + 1}",
+                )
+                taker_volume += recovered
+                if counted() >= target:
+                    break
+                usdt = await self.available("USDT")
             per_pair, _deployed = volume_cycle_plan(usdt, len(pairs))
             if per_pair < Decimal("10"):
                 stop_reason = f"USDT ${fmt(usdt)} too small"
@@ -906,13 +1146,15 @@ class Bot:
                 qty = align_down(per_pair / price, self._step(symbol))
                 if qty <= 0:
                     raise RuntimeError(f"{symbol}: qty rounds to 0")
-                cid = f"m{run_tag}-{cycle:02d}-{symbol.split('-')[0].lower()}-b"
-                order = await self._maker_order(symbol, "buy", qty, price, cid)
+                cid = maker_client_order_id(run_tag, cycle, symbol, "buy")
+                order = await self._maker_order(
+                    symbol, "buy", qty, price, cid, wait_sec=self.cfg.maker_wait_sec)
                 return symbol, price, qty, order
             buys = await asyncio.gather(*(maker_buy(s) for s in pairs),
                                         return_exceptions=True)
             held: list[tuple[str, Decimal, Decimal]] = []
             cycle_maker = Decimal("0")
+            cycle_taker = Decimal("0")
             for symbol, result in zip(pairs, buys):
                 if isinstance(result, BaseException):
                     log(f"Maker cycle {cycle} {symbol} buy failed: {result}")
@@ -941,8 +1183,9 @@ class Bot:
                 bid, ask = ba
                 tick = self._tick(symbol)
                 price = ask - tick if ask - bid > tick else ask
-                cid = f"m{run_tag}-{cycle:02d}-{symbol.split('-')[0].lower()}-s"
-                order = await self._maker_order(symbol, "sell", qty, price, cid)
+                cid = maker_client_order_id(run_tag, cycle, symbol, "sell")
+                order = await self._maker_order(
+                    symbol, "sell", qty, price, cid, wait_sec=self.cfg.maker_wait_sec)
                 filled = order.cum_quote() if order else Decimal("0")
                 sold_qty = (order.cum_qty.as_decimal()
                             if order is not None and order.cum_qty is not None
@@ -951,40 +1194,81 @@ class Bot:
                     f"filled=${fmt(filled)} status={order.status if order else 'unknown'}")
                 remainder = qty - sold_qty
                 taker_filled = Decimal("0")
+                taker_sold = Decimal("0")
                 if remainder > 0:
-                    taker_filled, _sold = await self._volume_sell(
+                    taker_filled, taker_sold = await self._volume_sell(
                         symbol, remainder, cid + "-t")
                     log(f"Maker cycle {cycle} {symbol} taker cleanup "
                         f"sold remainder for ${fmt(taker_filled)}")
-                    remainder = Decimal("0")
-                return symbol, filled, taker_filled, remainder, cost
+                # Whatever base is still ours after maker + taker sells
+                # (settlement lag, partial credit) stays pending for the
+                # recovery sell instead of being forgotten.
+                still_held = max(Decimal("0"), net_base - sold_qty - taker_sold)
+                return symbol, filled, taker_filled, still_held, cost
             sells = await asyncio.gather(
                 *(maker_sell(s, q, c) for s, q, c in held),
                 return_exceptions=True)
-            for result in sells:
+            for (symbol, qty, cost), result in zip(held, sells):
                 if isinstance(result, BaseException):
-                    log(f"Maker cycle {cycle} sell failed: {result} (base may stay held)")
+                    log(f"Maker cycle {cycle} {symbol} sell failed: {result} (base stays held)")
+                    old_qty, old_cost = pending.get(symbol, (Decimal("0"), Decimal("0")))
+                    pending[symbol] = (old_qty + qty, old_cost + cost)
                     continue
-                _sym, filled, taker_filled, _rem, _cost = result
+                _sym, filled, taker_filled, still_held, _cost = result
                 cycle_maker += filled
-                taker_volume += taker_filled
+                cycle_taker += taker_filled
+                if still_held > 0:
+                    frac = still_held / qty if qty > 0 else Decimal("0")
+                    old_qty, old_cost = pending.get(symbol, (Decimal("0"), Decimal("0")))
+                    pending[symbol] = (old_qty + still_held, old_cost + cost * frac)
             maker_volume += cycle_maker
+            taker_volume += cycle_taker
             usdt_after = await self.available("USDT")
+            equity_after = usdt_after + held_value_usd(pending)
             log(f"Maker cycle {cycle}: maker volume=${fmt(cycle_maker)} "
-                f"cumulative=${fmt(maker_volume)}/${fmt(target)} "
-                f"USDT=${fmt(usdt_after)} (start ${fmt(start_usdt)})")
-            if cycle_maker <= 0:
-                stop_reason = "zero maker fills in a full cycle; book flow too thin"
-                break
+                f"taker cleanup=${fmt(cycle_taker)} "
+                f"cumulative=${fmt(counted())}/${fmt(target)} "
+                f"USDT=${fmt(usdt_after)} held=${fmt(held_value_usd(pending))} "
+                f"drag=${fmt(start_usdt - equity_after)} (start ${fmt(start_usdt)})")
+            if cycle_maker + cycle_taker <= 0:
+                zero_streak += 1
+                if zero_streak >= 3:
+                    stop_reason = "3 consecutive cycles with zero fills; book flow too thin"
+                    break
+            else:
+                zero_streak = 0
+        if pending:
+            recovered, pending = await self._sell_held(
+                [(s, qty, cost) for s, (qty, cost) in pending.items()],
+                lambda s: maker_client_order_id(run_tag, cycle + 1, s, "sell") + "-f",
+                "Maker final recovery",
+            )
+            taker_volume += recovered
+            if pending:
+                log(f"Still holding {[s for s in pending]} "
+                    f"(~${fmt(held_value_usd(pending))}); recovery sell next run.")
         end_usdt = await self.available("USDT")
-        drag = start_usdt - end_usdt
-        drag_pct = (drag / maker_volume * 100) if maker_volume > 0 else Decimal("0")
+        end_equity = end_usdt + held_value_usd(pending)
+        drag = start_usdt - end_equity
+        total_volume = maker_volume + taker_volume
+        drag_pct = (drag / total_volume * 100) if total_volume > 0 else Decimal("0")
         fill_rate = (maker_volume / (placed_quote * 2) * 100) if placed_quote > 0 else Decimal("0")
-        log(f"Maker test done: {stop_reason}. cycles={cycle} "
+        log(f"{label} done: {stop_reason}. cycles={cycle} "
             f"maker_volume=${fmt(maker_volume)} taker_cleanup=${fmt(taker_volume)} "
+            f"total_volume=${fmt(total_volume)} "
+            f"day_volume=${fmt(already_today + total_volume)} "
             f"USDT start=${fmt(start_usdt)} end=${fmt(end_usdt)} "
-            f"drag=${fmt(drag)} drag_pct={fmt(drag_pct)}% of maker volume "
+            f"held=${fmt(held_value_usd(pending))} "
+            f"drag=${fmt(drag)} drag_pct={fmt(drag_pct)}% of total volume "
             f"approx_fill_rate={fmt(fill_rate)}%")
+
+    async def maker_test(self) -> None:
+        """Measure maker post-only drag on a small volume target.
+
+        No claim/convert: this measures drag on the current USDT balance.
+        """
+        await self.maker_loop(self.cfg.volume_target_usd, scheduled=False)
+
 
     async def trade_batch(self, states: list[PairState]) -> None:
         pending = [s for s in states if not s.sold]
@@ -1030,10 +1314,41 @@ class Bot:
         for state in pending:
             await self.market_sell_all(state)
 
+    def maker_dry_run_plan(self) -> None:
+        """Print the scheduled maker plan; places no claim and no orders."""
+        usdt = env_decimal("BOT_DRY_RUN_USDT", "1000")
+        pairs = self.cfg.volume_pairs
+        per_pair, deployed = volume_cycle_plan(usdt, len(pairs))
+        cycle_volume = deployed * 2
+        cycles = estimate_cycles_remaining(self.cfg.volume_target_usd, cycle_volume)
+        cycle_sec = self.cfg.maker_wait_sec * 2 + 10
+        log(
+            f"DRY RUN maker plan: claim, convert claim-credited reward only, "
+            f"then post-only cycles. USDT assumed=${fmt(usdt)} pairs={list(pairs)} "
+            f"per-pair buy=${fmt(per_pair)} deployed/cycle=${fmt(deployed)} "
+            f"ideal volume/cycle=${fmt(cycle_volume)} target=${fmt(self.cfg.volume_target_usd)}"
+        )
+        if cycles is None:
+            log("DRY RUN: balance too small to deploy anything; no cycles possible.")
+            return
+        log(
+            f"DRY RUN: ~{cycles} full-fill cycle(s) needed; at ~{cycle_sec:g}s/cycle "
+            f"that is ~{int(cycles * cycle_sec // 60)} min if every leg fills "
+            f"(budget {self.cfg.volume_max_minutes} min; partial fills take longer "
+            f"and may end below target). Idempotency: today's bot volume is "
+            f"rebuilt from order history first and the run no-ops if the day "
+            f"target is already met. Drag guard: stop at measured/projected "
+            f"drag > ${fmt(self.cfg.maker_max_drag_usd)}; equity floor "
+            f"{fmt(self.cfg.volume_min_balance_pct)}% of start."
+        )
+
     async def run(self, mode: str) -> None:
-        if mode == "volume" and self.cfg.dry_run:
+        if mode in {"volume", "maker"} and self.cfg.dry_run:
             # No API access needed: plan from BOT_DRY_RUN_USDT assumption.
-            self.volume_dry_run_plan()
+            if mode == "maker":
+                self.maker_dry_run_plan()
+            else:
+                self.volume_dry_run_plan()
             return
         await self.load_catalog()
         log(
@@ -1057,6 +1372,29 @@ class Bot:
                     f"to maker volume ${fmt(self.cfg.volume_target_usd)}; no orders.")
                 return
             await self.maker_test()
+            return
+        if mode == "maker":
+            # Idempotency first, fail closed: if today's bot volume cannot
+            # be read, do not trade at all rather than risk doubling the
+            # day (late schedule after a manual run, or vice versa).
+            try:
+                already = await self.today_volume()
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Maker: cannot read today's volume from order history "
+                    f"({exc}); aborting with no claim and no orders."
+                ) from exc
+            target = self.cfg.volume_target_usd
+            log(f"Maker: today's bot volume so far=${fmt(already)} "
+                f"day target=${fmt(target)}")
+            if already >= target:
+                log("Maker: day target already reached; no-op (anti-double).")
+                return
+            before = await self.snapshot_balances()
+            reward_caps = await self.claim_daily()
+            await self.convert_reward_delta(before, reward_caps)
+            await self.maker_loop(
+                target - already, scheduled=True, already_today=already)
             return
         await self.claim_daily()
         if mode == "claim":
@@ -1112,15 +1450,16 @@ async def amain() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--mode",
-        choices=["run", "check", "claim", "convert", "volume", "maker-test"],
+        choices=["run", "check", "claim", "convert", "volume", "maker", "maker-test"],
         default="run",
         help="run=claim+convert+trade (default), check=read-only, claim=claim only, "
-        "convert=sell all to USDT, volume=claim+convert+round-trip cycles to volume target, "
-        "maker-test=post-only maker drag test to volume target",
+        "convert=sell all to USDT, volume=claim+convert+market round-trip cycles to "
+        "volume target, maker=claim+convert reward+post-only maker cycles to day "
+        "volume target (scheduled mode), maker-test=post-only maker drag test",
     )
     args = parser.parse_args()
     cfg = Config.from_env()
-    if args.mode == "volume" and cfg.dry_run:
+    if args.mode in {"volume", "maker"} and cfg.dry_run:
         # Plan only; no credentials or API access required.
         bot = Bot(None, cfg, day_tag())  # type: ignore[arg-type]
         await bot.run(args.mode)
